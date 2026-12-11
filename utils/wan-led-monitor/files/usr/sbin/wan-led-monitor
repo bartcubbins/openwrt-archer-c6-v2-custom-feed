@@ -1,0 +1,126 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2025 Pavel Dubrova <pashadubrova@gmail.com>
+#
+# WAN LED like the stock TP-Link firmware:
+#   off   - no cable on the WAN port
+#   amber - cable plugged in, but no internet
+#   green - internet reachable
+
+. /lib/functions.sh
+
+LED_DIR=${LED_DIR:-/sys/class/leds}
+
+switch=switch0
+port=1
+iface=wan
+check_interval=10
+offline_interval=3
+green=green:wan
+amber=amber:wan
+hosts=""
+
+add_host() {
+	hosts="$hosts $1"
+}
+
+load_config() {
+	config_load wan-led-monitor
+	config_get switch main switch "$switch"
+	config_get port main port "$port"
+	config_get iface main interface "$iface"
+	config_get check_interval main check_interval "$check_interval"
+	config_get offline_interval main offline_interval "$offline_interval"
+	config_get green main green_led "$green"
+	config_get amber main amber_led "$amber"
+	config_list_foreach main host add_host
+	[ -n "$hosts" ] || hosts="1.1.1.1 8.8.8.8"
+}
+
+led_set() {
+	# $1 - led name, $2 - 0/1
+	[ -w "$LED_DIR/$1/brightness" ] && echo "$2" > "$LED_DIR/$1/brightness"
+}
+
+led_take() {
+	[ -w "$LED_DIR/$1/trigger" ] && echo none > "$LED_DIR/$1/trigger"
+	led_set "$1" 0
+}
+
+show() {
+	case "$1" in
+	online)	 led_set "$amber" 0; led_set "$green" 1 ;;
+	offline) led_set "$green" 0; led_set "$amber" 1 ;;
+	*)	 led_set "$green" 0; led_set "$amber" 0 ;;
+	esac
+}
+
+link_up() {
+	case "$(swconfig dev "$switch" port "$port" get link 2>/dev/null)" in
+	*link:up*) return 0 ;;
+	esac
+	return 1
+}
+
+iface_up() {
+	[ "$(ifstatus "$iface" 2>/dev/null | jsonfilter -e '@.up' 2>/dev/null)" = "true" ]
+}
+
+internet_up() {
+	local h
+	for h in $hosts; do
+		ping -q -c 1 -W 2 "$h" >/dev/null 2>&1 && return 0
+	done
+	return 1
+}
+
+cleanup() {
+	show disconnected
+	exit 0
+}
+
+load_config
+
+[ -d "$LED_DIR/$green" ] || {
+	logger -t wan-led-monitor "LED $green not found"
+	exit 1
+}
+
+trap cleanup INT TERM
+led_take "$green"
+led_take "$amber"
+
+state=""
+elapsed=$check_interval
+online=0
+
+while :; do
+	if ! link_up; then
+		new=disconnected
+		online=0
+		# probe as soon as the cable is back
+		elapsed=$check_interval
+	else
+		# only "swconfig get link" runs every second; the interface
+		# status and the ping cost several forks, so do them every
+		# check_interval seconds (offline_interval while offline, to
+		# catch DHCP finishing after the cable is plugged in)
+		limit=$check_interval
+		[ "$online" -eq 1 ] || limit=$offline_interval
+		if [ "$elapsed" -ge "$limit" ]; then
+			if iface_up && internet_up; then online=1; else online=0; fi
+			elapsed=0
+		fi
+		if [ "$online" -eq 1 ]; then new=online; else new=offline; fi
+	fi
+
+	if [ "$new" != "$state" ]; then
+		show "$new"
+		logger -t wan-led-monitor "$new"
+		state=$new
+	fi
+
+	sleep 1 &
+	wait $!
+	elapsed=$((elapsed + 1))
+done

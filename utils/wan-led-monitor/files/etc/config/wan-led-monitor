@@ -1,0 +1,16 @@
+config monitor 'main'
+	option enabled '1'
+	# swconfig device and port the WAN socket is wired to
+	option switch 'switch0'
+	option port '1'
+	# logical interface that must be up before we ping
+	option interface 'wan'
+	# hosts to probe, any reply means "online"
+	list host '1.1.1.1'
+	list host '8.8.8.8'
+	# seconds between internet probes (link is polled every second)
+	option check_interval '10'
+	# re-check interval while there is no internet
+	option offline_interval '3'
+	option green_led 'green:wan'
+	option amber_led 'amber:wan'
